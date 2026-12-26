@@ -1,0 +1,3 @@
+# Strona to gotowy plik w folderze public, bez budowania
+[build]
+  publish = "public"
