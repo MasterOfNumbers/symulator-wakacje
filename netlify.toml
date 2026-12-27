@@ -1,3 +1,3 @@
-# Strona to gotowy plik w folderze docs, bez budowania
+# Strona to gotowy plik index.html, bez budowania
 [build]
-  publish = "docs"
+  publish = "."
