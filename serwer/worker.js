@@ -1,15 +1,16 @@
+import { Bitwa } from './bitwa.js';
 // Serwer multiplayer gry "Symulator opalania" (Cloudflare Workers + Durable Objects).
 // Jeden pokój = jeden obiekt Pokoj. Ruch leci binarnie, reszta jako krótki JSON.
 // Gra: https://masterofnumbers.github.io/symulator-wakacje/
 const SKAD = ['https://masterofnumbers.github.io'];
-const MAX_GRACZY = 4, CISZA = 70000, WERSJA = 1;
+const MAX_GRACZY = 4, CISZA = 70000, WERSJA = 1, WYDANIE = 2;
 const POSTACIE = ['k0', 'k1', 'k2', 'k3', 'g0', 'g1', 'g2', 'g4'];
 const KOD = /^\/p\/([A-HJ-NP-Z2-9]{6})$/;
 
 export default {
   async fetch(req, env) {
     const u = new URL(req.url);
-    if (u.pathname === '/') return new Response('Serwer gry działa. Wersja ' + WERSJA, { headers: { 'content-type': 'text/plain; charset=utf-8', 'access-control-allow-origin': '*' } });
+    if (u.pathname === '/') return new Response('Serwer gry działa. Wersja ' + WYDANIE, { headers: { 'content-type': 'text/plain; charset=utf-8', 'access-control-allow-origin': '*' } });
     const m = KOD.exec(u.pathname);
     if (!m) return new Response('Nie ma takiej strony', { status: 404 });
     if (req.headers.get('Upgrade') !== 'websocket') return new Response('Tu łączy się tylko gra', { status: 426 });
@@ -27,6 +28,7 @@ export class Pokoj {
     this.ctx = ctx;
     this.zeton = new WeakMap(); // ochrona przed zalewaniem
     this.slad = new WeakMap(); // czas ostatniej wiadomości
+    this.b = null; // trwająca wodna bitwa
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('p', 'o'));
   }
   // gracze, którzy już się przedstawili
@@ -54,7 +56,7 @@ export class Pokoj {
   }
   koniec(ws, kod, czemu) {
     const d = ws.deserializeAttachment() || {};
-    if (!d.x) { ws.serializeAttachment({ ...d, x: 1 }); if (d.n) this.wszyscy({ k: 'wyszedl', n: d.n }, ws); }
+    if (!d.x) { ws.serializeAttachment({ ...d, x: 1 }); if (d.n) { this.wszyscy({ k: 'wyszedl', n: d.n }, ws); this.pas(d.n); } }
     try { ws.close(kod, czemu); } catch (e) {}
   }
   // najwyżej 45 wiadomości na sekundę, z zapasem na chwilowe zatory
@@ -74,6 +76,7 @@ export class Pokoj {
       const v = new DataView(m);
       if (v.getUint8(0) !== 1 || !liczba(v.getFloat32(8, true)) || !liczba(v.getFloat32(12, true)) || !liczba(v.getFloat32(16, true))) return;
       v.setUint8(1, d.n); // numer nadaje serwer, nie da się podszyć pod kogoś innego
+      if (this.b) this.b.ruch(d.n, v.getFloat32(8, true), v.getFloat32(12, true), v.getFloat32(16, true), Date.now());
       this.wszyscy(m, ws);
       return;
     }
@@ -84,12 +87,28 @@ export class Pokoj {
     if (!d.n) return;
     if (q.k === 'ja' && POSTACIE.includes(q.p)) { d.p = q.p; d.i = imie(q.i); ws.serializeAttachment(d); this.wszyscy({ k: 'ja', n: d.n, p: d.p, i: d.i }, ws); }
     else if (q.k === 'gest' && Number.isInteger(q.g) && q.g >= 0 && q.g < 20) this.wszyscy({ k: 'gest', n: d.n, g: q.g }, ws);
+    else if (q.k === 'strzal') { if (this.b && Array.isArray(q.o) && Array.isArray(q.d) && q.o.length === 3 && q.d.length === 3) this.b.strzal(d.n, q.o, q.d, +q.w, Date.now()); }
+    else if (q.k === 'bitwa') this.bitwa(d);
+    else if (q.k === 'gram') { if (this.b) this.b.dolacz(d.n, d.i, Date.now()); }
+    else if (q.k === 'pas') this.pas(d.n);
     else if (q.k === 'miejsce') { // leżak, huśtawka albo przyrząd: pierwszy zajmuje
       const c = typeof q.c === 'string' && /^[a-z][-0-9a-z,]{0,20}$/.test(q.c) ? q.c : '';
       if (c && this.gracze().some(([w, e]) => w !== ws && e.c === c)) return this.wyslij(ws, { k: 'zajete', c });
       d.c = c; ws.serializeAttachment(d); this.wszyscy({ k: 'miejsce', n: d.n, c }, ws);
     }
   }
+  // bitwa liczona 20 razy na sekundę, tylko dopóki trwa
+  bitwa(d) {
+    const t = Date.now();
+    if (!this.b) {
+      const b = this.b = new Bitwa((e, bez) => { const s = JSON.stringify(e); for (const [w, g] of this.gracze()) if (g.n !== bez) this.wyslij(w, s); }, this.gracze().map(([, g]) => g.p), t);
+      this.wszyscy({ ...b.opis(t), kto: d.n });
+      this.zegar = setInterval(() => { b.krok(Date.now()); if (b.st === 'koniec') this.stop(); }, 50);
+    }
+    this.b.dolacz(d.n, d.i, t);
+  }
+  pas(n) { if (this.b && !this.b.odejdz(n)) { this.stop(); this.wszyscy({ k: 'koniec', l: [] }); } }
+  stop() { clearInterval(this.zegar); this.b = null; }
   hej(ws, d, q) {
     if (d.n) return;
     if (q.w !== WERSJA) return this.koniec(ws, 4004, 'wersja');
@@ -102,6 +121,7 @@ export class Pokoj {
     d = { od: Date.now(), n, kto, p: POSTACIE.includes(q.p) ? q.p : 'k0', i: imie(q.i), c: '' };
     ws.serializeAttachment(d);
     this.wyslij(ws, { k: 'witaj', n, max: MAX_GRACZY, g: inni.map(([, e]) => ({ n: e.n, p: e.p, i: e.i, c: e.c })) });
+    if (this.b) this.wyslij(ws, { ...this.b.opis(Date.now()), kto: 0 });
     this.wszyscy({ k: 'wszedl', n, p: d.p, i: d.i, c: '' }, ws);
   }
   async webSocketClose(ws) { this.koniec(ws, 1000, 'pa'); }
