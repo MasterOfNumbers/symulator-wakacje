@@ -3,7 +3,7 @@ import { Bitwa } from './bitwa.js';
 // Jeden pokój = jeden obiekt Pokoj. Ruch leci binarnie, reszta jako krótki JSON.
 // Gra: https://masterofnumbers.github.io/symulator-wakacje/
 const SKAD = ['https://masterofnumbers.github.io'];
-const MAX_GRACZY = 4, CISZA = 70000, WERSJA = 1, WYDANIE = 2;
+const MAX_GRACZY = 4, CISZA = 70000, WERSJA = 1, WYDANIE = 3, POWROT = 20000;
 const POSTACIE = ['k0', 'k1', 'k2', 'k3', 'g0', 'g1', 'g2', 'g4'];
 const KOD = /^\/p\/([A-HJ-NP-Z2-9]{6})$/;
 
@@ -28,6 +28,7 @@ export class Pokoj {
     this.ctx = ctx;
     this.zeton = new WeakMap(); // ochrona przed zalewaniem
     this.slad = new WeakMap(); // czas ostatniej wiadomości
+    this.wroc = new Map(); // kto -> numer, na który może wrócić
     this.b = null; // trwająca wodna bitwa
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('p', 'o'));
   }
@@ -56,7 +57,7 @@ export class Pokoj {
   }
   koniec(ws, kod, czemu) {
     const d = ws.deserializeAttachment() || {};
-    if (!d.x) { ws.serializeAttachment({ ...d, x: 1 }); if (d.n) { this.wszyscy({ k: 'wyszedl', n: d.n }, ws); this.pas(d.n); } }
+    if (!d.x) { ws.serializeAttachment({ ...d, x: 1 }); if (d.n) { this.wszyscy({ k: 'wyszedl', n: d.n }, ws); if (this.b && d.kto && kod !== 4003) { this.wroc.set(d.kto, { n: d.n, t: Date.now() }); this.b.zniknal(d.n, Date.now()); } else this.pas(d.n); } }
     try { ws.close(kod, czemu); } catch (e) {}
   }
   // najwyżej 45 wiadomości na sekundę, z zapasem na chwilowe zatory
@@ -103,12 +104,13 @@ export class Pokoj {
     if (!this.b) {
       const b = this.b = new Bitwa((e, bez) => { const s = JSON.stringify(e); for (const [w, g] of this.gracze()) if (g.n !== bez) this.wyslij(w, s); }, this.gracze().map(([, g]) => g.p), t);
       this.wszyscy({ ...b.opis(t), kto: d.n });
-      this.zegar = setInterval(() => { b.krok(Date.now()); if (b.st === 'koniec') this.stop(); }, 50);
+      this.zegar = setInterval(() => { b.krok(Date.now()); this.niewrocili(); if (b.st === 'koniec') this.stop(); }, 50);
     }
     this.b.dolacz(d.n, d.i, t);
   }
   pas(n) { if (this.b && !this.b.odejdz(n)) { this.stop(); this.wszyscy({ k: 'koniec', l: [] }); } }
-  stop() { clearInterval(this.zegar); this.b = null; }
+  niewrocili() { const t = Date.now(); for (const [k, q] of this.wroc) if (t - q.t > POWROT) { this.wroc.delete(k); this.pas(q.n); if (!this.b) return; } }
+  stop() { clearInterval(this.zegar); this.b = null; this.wroc.clear(); }
   hej(ws, d, q) {
     if (d.n) return;
     if (q.w !== WERSJA) return this.koniec(ws, 4004, 'wersja');
@@ -117,11 +119,15 @@ export class Pokoj {
     for (const [w, e] of this.gracze()) if (kto && e.kto === kto) this.koniec(w, 4005, 'drugie polaczenie'); // powrót po zerwaniu
     const inni = this.gracze();
     if (inni.length >= MAX_GRACZY) return this.koniec(ws, 4001, 'pelno');
-    let n = 1; while (inni.some(([, e]) => e.n === n)) n++;
+    const w = kto ? this.wroc.get(kto) : null, zaj = i => inni.some(([, e]) => e.n === i);
+    let n = 1; while (zaj(n) || [...this.wroc.values()].some(e => e.n === n)) n++;
+    if (w && !zaj(w.n)) n = w.n;
+    if (n > MAX_GRACZY) return this.koniec(ws, 4001, 'pelno');
+    this.wroc.delete(kto);
     d = { od: Date.now(), n, kto, p: POSTACIE.includes(q.p) ? q.p : 'k0', i: imie(q.i), c: '' };
     ws.serializeAttachment(d);
-    this.wyslij(ws, { k: 'witaj', n, max: MAX_GRACZY, g: inni.map(([, e]) => ({ n: e.n, p: e.p, i: e.i, c: e.c })) });
-    if (this.b) this.wyslij(ws, { ...this.b.opis(Date.now()), kto: 0 });
+    this.wyslij(ws, { k: 'witaj', n, max: MAX_GRACZY, b: this.b ? 1 : 0, g: inni.map(([, e]) => ({ n: e.n, p: e.p, i: e.i, c: e.c })) });
+    if (this.b) { const wr = this.b.wrocil(n, Date.now()); if (!wr) this.wyslij(ws, { ...this.b.opis(Date.now()), kto: 0 }); else this.wyslij(ws, { ...this.b.opis(Date.now()), kto: 0, wr }); }
     this.wszyscy({ k: 'wszedl', n, p: d.p, i: d.i, c: '' }, ws);
   }
   async webSocketClose(ws) { this.koniec(ws, 1000, 'pa'); }

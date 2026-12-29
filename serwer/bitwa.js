@@ -28,6 +28,9 @@ class Bitwa {
   lista() { return [...this.l.values()].filter(q => !q.bot || q.gra).map(q => [q.n, Math.round(q.m), Math.round(q.w), q.pkt, q.i]); }
   dolacz(n, i, t) { if (this.st === 'koniec' || this.l.has(n)) return; this.l.set(n, { n, i, x: 0, y: -50, z: 0, h: [], m: 0, w: 100, pkt: 0, odp: 0, osl: t + 2500, th: 0, ts: 0, tr: 0 }); this.start(this.l.get(n), t); this.zm = true; }
   odejdz(n) { if (this.l.delete(n)) this.zm = true; return [...this.l.values()].some(q => !q.bot); }
+  // zerwane połączenie: gracz znika z parku, ale punkty czekają
+  zniknal(n, t) { const q = this.l.get(n); if (q) { q.brak = 1; q.h.length = 0; } }
+  wrocil(n, t) { const q = this.l.get(n); if (!q || !q.brak) return null; q.brak = 0; q.osl = t + 2000; this.zm = true; return { m: Math.round(q.m), w: Math.round(q.w), odp: Math.max(0, q.odp - t) }; }
   // punkt startu jak najdalej od przeciwników
   start(q, t) { let b = null, m = -1; for (const p of PUNKTY) { let d = 60; for (const e of this.l.values()) if (e !== q && (!e.bot || e.zly > t)) d = Math.min(d, Math.hypot(e.x - p[0], e.z - p[1])); d = Math.min(d, 30) + this.r() * 6; if (d > m) { m = d; b = p; } } if (q.bot) { q.x = b[0]; q.z = b[1]; q.h.length = 0; } else this.w({ k: 'start', n: q.n, x: b[0], z: b[1] }); }
   ruch(n, x, y, z, t) { const q = this.l.get(n); if (!q || q.bot) return; q.x = x; q.y = y; q.z = z; q.wid = t; this.slad(q, t); }
@@ -48,7 +51,7 @@ class Bitwa {
     if (this.st === 'gra' && t >= this.kon) { this.st = 'koniec'; this.k.length = 0; this.w({ k: 'koniec', l: this.lista().sort((a, b) => b[3] - a[3]) }); return; }
     if (this.st === 'koniec') return;
     for (const q of this.l.values()) {
-      if (q.odp) { if (q.odp <= t) { q.odp = 0; q.m = 0; q.w = 100; q.osl = t + 2000; this.start(q, t); this.zm = true; } continue; }
+      if (q.odp) { if (q.odp <= t) { q.odp = 0; q.m = 0; q.w = 100; q.osl = t + 2000; if (!q.brak) this.start(q, t); this.zm = true; } continue; }
       if (q.m > 0 && t - (q.tm || 0) > 3500) { q.m = Math.max(0, q.m - 4 * dt); this.zm = true; }
       if (!q.bot && q.w < 100 && t - q.ts > 600 && (mapWoda(q.x, q.z) || Math.hypot(q.x - KRAN[0], q.z - KRAN[1]) < 2)) { q.w = Math.min(100, q.w + 45 * dt); this.zm = true; }
       if (q.bot) this.gosc(q, dt, t); }
@@ -57,7 +60,7 @@ class Bitwa {
     if (this.zm && t - this.tp > 240) { this.tp = t; this.zm = false; this.w({ k: 'l', l: this.lista(), do: Math.max(0, this.kon - t) }); } }
   pociski(t) { const p = [0, 0, 0]; this.k = this.k.filter(s => { const T = Math.min((t - s.t) / 1000, STRUGA.zycie);
       while (s.s < T) { s.s = Math.min(T, s.s + .012); strugaP(s.o, s.d, s.s, p); if (p[1] < mapPod(p[0], p[2]) || mapMur(p[0], p[1], p[2])) return false;
-        for (const q of this.l.values()) { if (q.n === s.n || q.odp > t) continue; const h = this.gdzie(q, s.t + s.s * 1000 - s.wst); if (!h) continue; const y = p[1] - h[2]; if (y > -.05 && y < 1.82 && Math.hypot(p[0] - h[1], p[2] - h[3]) < (y > 1.5 ? .24 : .37)) { this.traf(q, s.n, p, t); return false; } } }
+        for (const q of this.l.values()) { if (q.n === s.n || q.odp > t || q.brak) continue; const h = this.gdzie(q, s.t + s.s * 1000 - s.wst); if (!h) continue; const y = p[1] - h[2]; if (y > -.05 && y < 1.82 && Math.hypot(p[0] - h[1], p[2] - h[3]) < (y > 1.5 ? .24 : .37)) { this.traf(q, s.n, p, t); return false; } } }
       return s.s < STRUGA.zycie; }); }
   widzi(a, c) { const n = Math.ceil(Math.hypot(c[0] - a[0], c[2] - a[2]) / .3); for (let i = 1; i < n; i++) { const f = i / n; if (mapMur(a[0] + (c[0] - a[0]) * f, a[1] + (c[1] - a[1]) * f + .25 * Math.sin(f * 3.14), a[2] + (c[2] - a[2]) * f)) return false; } return true; }
   // droga omijająca przeszkody i basen, liczona na siatce metr na metr
@@ -65,8 +68,8 @@ class Bitwa {
     const bl = k => { if (k < 0) return -1; if (wol[k]) return k; for (let r = 1; r < 9; r++) for (let j = -r; j <= r; j++) for (let i = -r; i <= r; i++) { const X = k % W + i, Y = (k / W | 0) + j; if (X >= 0 && Y >= 0 && X < W && Y < H && wol[Y * W + X]) return Y * W + X; } return -1; }, a = bl(c(q.x, q.z)), b = bl(c(x, z)); if (a < 0 || b < 0) return null;
     const od = new Int32Array(W * H).fill(-1), f = [b]; od[b] = b; for (let i = 0; i < f.length && od[a] < 0; i++) { const k = f[i], X = k % W; for (const [m, e] of [[1, X < W - 1], [-1, X > 0], [W, k + W < W * H], [-W, k >= W]]) if (e && wol[k + m] && od[k + m] < 0) { od[k + m] = k; f.push(k + m); } } if (od[a] < 0) return null;
     const o = []; for (let k = a, i = 0; i < 400; i++) { o.push([MAPA.x + k % W + .5, MAPA.z + (k / W | 0) + .5]); if (k === b) break; k = od[k]; } return o; }
-  gosc(q, dt, t) { const zl = q.zly > t; let c = zl ? this.l.get(q.na) : null; if (c && c.odp > t) c = null; let cx, cz, v = zl ? 3 : 1.1, ry = null, stoi = false;
-    if (zl && !c) for (const e of this.l.values()) if (!e.bot && !(e.odp > t)) { c = e; q.na = e.n; break; }
+  gosc(q, dt, t) { const zl = q.zly > t; let c = zl ? this.l.get(q.na) : null; if (c && (c.odp > t || c.brak)) c = null; let cx, cz, v = zl ? 3 : 1.1, ry = null, stoi = false;
+    if (zl && !c) for (const e of this.l.values()) if (!e.bot && !(e.odp > t) && !e.brak) { c = e; q.na = e.n; break; }
     if (c) { const d = Math.hypot(c.x - q.x, c.z - q.z), oko = [q.x, 1.35, q.z], cel = [c.x, c.y + 1.15, c.z], wi = d < 17 && this.widzi(oko, cel); if (q.tz === undefined || t > q.tz) { q.tz = t + 900 + this.r() * 1300; q.bok = this.r() < .5 ? -1 : 1; }
       if (wi) { ry = Math.atan2(c.x - q.x, c.z - q.z); const k = d > 10 ? 1 : d < 5 ? -1 : 0; cx = q.x + (Math.sin(ry) * k + Math.cos(ry) * q.bok * .9) * 1.2; cz = q.z + (Math.cos(ry) * k - Math.sin(ry) * q.bok * .9) * 1.2; v = 2.2; q.dr = null;
         if (t > q.ts && this.st === 'gra') { q.ts = t + 420 + this.r() * 700; const h = c.h.length > 5 ? c.h[c.h.length - 6] : null, l = c.h[c.h.length - 1], T = d / STRUGA.v, s = h && l && l[0] > h[0] ? Math.min(1.2, T / ((l[0] - h[0]) / 1000)) * .7 : 0, e = .35 + d * .055, R = () => (this.r() + this.r() - 1) * e;
